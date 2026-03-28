@@ -1,0 +1,227 @@
+# =========================================================
+#  EV OPTIMIZATION BACKEND (FLASK API)
+#  Project: Stochastic Reliability Modeling of EV Infrastructure
+# =========================================================
+
+import os
+import urllib.parse
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+from sqlalchemy import create_engine
+from werkzeug.utils import secure_filename
+import pandas as pd
+import numpy as np
+
+# 1. INITIALIZE APP
+app = Flask(__name__)
+CORS(app)  # Enable Cross-Origin Resource Sharing (allows frontend to talk to backend)
+
+# 2. CONFIGURATION & DATABASE SETUP
+# ---------------------------------------------------------
+DB_HOST = "localhost"
+DB_PORT = "5432"
+DB_NAME = "EV optimization"  # Your Database Name
+DB_USER = "postgres"         # Your Username
+RAW_PASS = "Ravi@0911"       # Your Password
+# Encode password to handle special characters like '@' safely
+DB_PASS_ENCODED = urllib.parse.quote_plus(RAW_PASS)
+
+# Create the Connection String
+connection_str = f'postgresql://{DB_USER}:{DB_PASS_ENCODED}@{DB_HOST}:{DB_PORT}/{DB_NAME}'
+
+# Create the Database Engine (with connection pooling for speed)
+engine = create_engine(connection_str, pool_size=10, max_overflow=20)
+
+# Configure Upload Folder
+UPLOAD_FOLDER = 'uploads'
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+
+# 3. MATHEMATICAL ENGINE (The "Brain")
+# ---------------------------------------------------------
+def calculate_metrics(df_subset):
+    """
+    Performs the core mathematical calculations defined in the Syllabus.
+    - Unit II: Exponential Distribution (Reliability)
+    - Unit IV: Least Squares / Optimization Scores
+    """
+    if df_subset.empty:
+        return None
+    
+    # --- A. RELIABILITY CALCULATION (Stochastic Model) ---
+    # We define a 'failure' as any time Reliability Index drops below 0.117 (25th percentile)
+    threshold = 0.117
+    failures = df_subset[df_subset['Reliability_Index'] < threshold].index.to_series()
+    
+    if len(failures) > 1:
+        # Calculate 'x': Time gaps between failures
+        time_gaps = failures.diff().dropna()
+        
+        # Calculate MTTF (Mean Time To Failure)
+        mttf = time_gaps.mean()
+        
+        # Calculate Lambda (λ): Failure Rate
+        lam = 1 / mttf if mttf > 0 else 0
+        
+        # Calculate Reliability R(t) at t=5 hours
+        # Formula: R(t) = e^(-λt)
+        reliability_score = np.exp(-lam * 5) * 100
+    else:
+        # Perfect score if no failures found
+        mttf = 999.99
+        lam = 0.0000
+        reliability_score = 100.0
+
+    # --- B. GRID CRITICALITY METRICS ---
+    # LOLE: Loss of Load Expectation (Average hours of load loss)
+    avg_lole = df_subset['LOLE_hr'].mean()
+    
+    # EENS: Expected Energy Not Served (Total MWh lost)
+    total_eens = df_subset['EENS_MWh'].sum()
+    
+    # Optimization Score: How well the algorithm performed (0 to 1 scale -> convert to %)
+    opt_score = df_subset['Optimization_Score'].mean() * 100
+
+    return {
+        "mttf_hours": round(mttf, 2),
+        "lambda_val": round(lam, 4),
+        "reliability_pct": round(reliability_score, 1),
+        "lole_score": round(avg_lole, 3),
+        "eens_total": round(total_eens, 2),
+        "opt_score": round(opt_score, 1)
+    }
+
+# 4. API ENDPOINTS (The "Interface")
+# ---------------------------------------------------------
+
+@app.route('/api/dashboard-data', methods=['GET'])
+def get_dashboard_data():
+    """
+    Fetches all data and calculates metrics for the Main Dashboard.
+    """
+    try:
+        # Read from PostgreSQL
+        query = "SELECT * FROM ev_reliability_data"
+        df = pd.read_sql(query, engine)
+        
+        # 1. Global System Metrics (All Data)
+        global_metrics = calculate_metrics(df)
+        
+        # 2. Scenario Analysis (Comparing different conditions)
+        # Scenario A: High Renewable Energy (> 75th percentile)
+        df_high_renew = df[df['Renewable_Input_kW'] > df['Renewable_Input_kW'].quantile(0.75)]
+        
+        # Scenario B: High Grid Load (> 75th percentile)
+        df_high_load = df[df['Grid_Load_kW'] > df['Grid_Load_kW'].quantile(0.75)]
+        
+        # Scenario C: High Temperature (> 30C)
+        df_high_temp = df[df['Temperature_C'] > 30]
+
+        scenarios = [
+            {"name": "Current Baseline", "metrics": global_metrics},
+            {"name": "High Renewable Input", "metrics": calculate_metrics(df_high_renew)},
+            {"name": "High Grid Load", "metrics": calculate_metrics(df_high_load)},
+            {"name": "High Temperature", "metrics": calculate_metrics(df_high_temp)}
+        ]
+
+        return jsonify({
+            "global": global_metrics,
+            "scenarios": [s for s in scenarios if s['metrics'] is not None]
+        })
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/predict', methods=['POST'])
+def predict_outcome():
+    """
+    PREDICTION ENGINE:
+    Uses 'Nearest Neighbor' logic to simulate future outcomes based on user sliders.
+    """
+    try:
+        data = request.json
+        input_temp = float(data.get('temperature', 25))
+        input_renew = float(data.get('renewable', 150))
+        
+        # Load Data
+        df = pd.read_sql("SELECT * FROM ev_reliability_data", engine)
+        
+        # Filter for rows that match user inputs (within a range)
+        # Looking for data where Temp is +/- 5 degrees and Renewable is +/- 100 kW
+        mask = (
+            (df['Temperature_C'].between(input_temp - 5, input_temp + 5)) &
+            (df['Renewable_Input_kW'].between(input_renew - 100, input_renew + 100))
+        )
+        
+        filtered_df = df[mask]
+        
+        # If no exact match found, fallback to the whole dataset to prevent crash
+        if filtered_df.empty:
+            filtered_df = df
+            match_type = "Global Average (No Exact Match)"
+        else:
+            match_type = "Historical Exact Match"
+
+        # Calculate results on this filtered data
+        prediction = calculate_metrics(filtered_df)
+        
+        # Generate NLP (Natural Language) Analysis
+        status = "CRITICAL"
+        rec = "Reduce Load Immediately"
+        
+        if prediction['reliability_pct'] > 80:
+            status = "OPTIMAL"
+            rec = "System Healthy. Maximize Charging Rate."
+        elif prediction['reliability_pct'] > 50:
+            status = "STABLE"
+            rec = "Monitor Battery Levels. Activate Storage."
+            
+        analysis_text = f"Simulation based on {len(filtered_df)} historical data points. {match_type}."
+
+        return jsonify({
+            "numbers": prediction,
+            "text": {
+                "status": status,
+                "recommendation": rec,
+                "analysis": analysis_text
+            }
+        })
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route('/api/upload', methods=['POST'])
+def upload_file():
+    """
+    Allows user to upload a new CSV. It cleans it and replaces the Database table.
+    """
+    if 'file' not in request.files:
+        return jsonify({"error": "No file part"}), 400
+        
+    file = request.files['file']
+    
+    if file.filename == '':
+        return jsonify({"error": "No selected file"}), 400
+        
+    if file:
+        filename = secure_filename(file.filename)
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        file.save(filepath)
+        
+        try:
+            # Process the CSV
+            df = pd.read_csv(filepath)
+            
+            # Clean Column Names (SQL standard)
+            df.columns = df.columns.str.replace('%', 'Pct').str.replace(' ', '_')
+            
+            # Update Database
+            df.to_sql('ev_reliability_data', engine, if_exists='replace', index=False)
+            
+            return jsonify({"message": "File Uploaded & Database Updated Successfully!"})
+        except Exception as e:
+            return jsonify({"error": str(e)}), 500
+
+# 5. RUN SERVER
+if __name__ == '__main__':
+    app.run(debug=True, port=5000)
